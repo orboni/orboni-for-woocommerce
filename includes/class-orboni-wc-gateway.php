@@ -5,8 +5,9 @@ defined('ABSPATH') || exit;
 /**
  * "Crypto" at checkout: the buyer is sent to Orboni's payment page, picks a
  * coin and pays to the store's own wallet; the order is marked paid by the
- * signed webhook (`Orboni_WC_Webhook`), or by reading the session back when
- * the buyer returns to the "order received" page, whichever comes first.
+ * signed webhook (`Orboni_WC_Webhook`), by reading the session back when the
+ * buyer returns to the "order received" page, or by a scheduled check,
+ * whichever comes first.
  */
 class Orboni_WC_Gateway extends WC_Payment_Gateway
 {
@@ -61,7 +62,12 @@ class Orboni_WC_Gateway extends WC_Payment_Gateway
         $this->description = (string) $this->get_option('description');
 
         add_action('woocommerce_update_options_payment_gateways_'.$this->id, [$this, 'process_admin_options']);
-        add_action('woocommerce_thankyou_'.$this->id, [$this, 'on_return']);
+    }
+
+    public static function register()
+    {
+        // For any payment method: a buyer who went back and chose another may still have paid here.
+        add_action('woocommerce_thankyou', [self::class, 'on_return'], 1);
     }
 
     public function init_form_fields()
@@ -185,7 +191,7 @@ class Orboni_WC_Gateway extends WC_Payment_Gateway
     {
         $order = wc_get_order($order_id);
         if (! $order instanceof WC_Order) {
-            return ['result' => 'failure'];
+            return ['result' => 'failure', 'redirect' => ''];
         }
 
         $currency = strtoupper((string) $order->get_currency());
@@ -196,23 +202,44 @@ class Orboni_WC_Gateway extends WC_Payment_Gateway
                 $currency
             ), 'error');
 
-            return ['result' => 'failure'];
+            return ['result' => 'failure', 'redirect' => ''];
         }
 
         $amount = self::minor((float) $order->get_total(), $currency);
         if ($currency === 'USD' && $amount < self::MIN_CENTS) {
             wc_add_notice(__('This order is below the minimum for a crypto payment ($1).', 'orboni-for-woocommerce'), 'error');
 
-            return ['result' => 'failure'];
+            return ['result' => 'failure', 'redirect' => ''];
         }
 
         $api = new Orboni_WC_Api((string) $this->get_option('secret_key'));
+        $read = [];
+
+        // Money on one of the order's pages that the order does not follow yet, or that is still to come: no second page.
+        foreach (array_reverse(array_slice(Orboni_WC_Order_Sync::sessions($order), -Orboni_WC_Order_Sync::PAGES_READ)) as $id) {
+            $session = $read[$id] = $api->get_session($id);
+            if (is_wp_error($session)) {
+                // No such session, or no such key: another project's, which this one cannot read.
+                if (! in_array((int) (((array) $session->get_error_data())['status'] ?? 0), [401, 404], true)) {
+                    Orboni_WC_Log::error(sprintf('Order %d: could not read session %s: %s', $order->get_id(), $id, $session->get_error_message()));
+
+                    return self::unavailable();
+                }
+            } elseif (($session['payment_status'] ?? '') === 'partially_paid' && self::reusable($session)) {
+                // That page asks for the rest.
+                return ['result' => 'success', 'redirect' => $session['url']];
+            } elseif (Orboni_WC_Order_Sync::pays($order, $session)) {
+                Orboni_WC_Order_Sync::sync($order->get_id(), $id);
+
+                return ['result' => 'success', 'redirect' => $this->get_return_url($order)];
+            }
+        }
 
         // Back from the payment page, or the form sent twice: the session still open
         // for this amount is reused, unless it has run out or is about to.
         $existing = (string) $order->get_meta(self::META_SESSION);
         if ($existing !== '' && (int) $order->get_meta(self::META_AMOUNT) === $amount) {
-            $session = $api->get_session($existing);
+            $session = $read[$existing] ?? $api->get_session($existing);
             if (self::reusable($session)) {
                 return ['result' => 'success', 'redirect' => $session['url']];
             }
@@ -235,30 +262,42 @@ class Orboni_WC_Gateway extends WC_Payment_Gateway
             $type = self::error_type($session);
             Orboni_WC_Log::error(sprintf('Order %d: Orboni refused a session (%s): %s', $order->get_id(), $type, $session->get_error_message()));
 
-            // Below the least Orboni takes: under a network's minimum, or worth under $1 in another currency.
             $param = is_array($session->get_error_data()) ? (string) (($session->get_error_data())['param'] ?? '') : '';
-            if ($type === 'amount_too_small' || ($type === 'invalid_request_error' && $param === 'amount')) {
+            if ($type === 'amount_too_small') {
+                // Under the minimum of every network it could be paid on.
                 wc_add_notice(__('This order is below the minimum amount for a crypto payment.', 'orboni-for-woocommerce'), 'error');
+            } elseif ($type === 'invalid_request_error' && $param === 'amount') {
+                // Outside Orboni's own limits, at either end.
+                wc_add_notice(__('This amount is too small or too large for a crypto payment.', 'orboni-for-woocommerce'), 'error');
             } else {
-                wc_add_notice(__('Crypto payment is not available right now. Please try again in a minute or choose another payment method.', 'orboni-for-woocommerce'), 'error');
+                return self::unavailable();
             }
 
-            return ['result' => 'failure'];
+            return ['result' => 'failure', 'redirect' => ''];
         }
 
         if (! is_string($session['id'] ?? null) || ! is_string($session['url'] ?? null)) {
             Orboni_WC_Log::error(sprintf('Order %d: Orboni answered without a session id or url.', $order->get_id()));
-            wc_add_notice(__('Crypto payment is not available right now. Please try again in a minute or choose another payment method.', 'orboni-for-woocommerce'), 'error');
 
-            return ['result' => 'failure'];
+            return self::unavailable();
         }
 
-        $known = $order->get_meta(self::META_SESSIONS);
-        $known = is_array($known) ? $known : [];
-        $known[] = $session['id'];
+        // Saved before the buyer sees the page: a payment on a page the order
+        // does not know would be nobody's. The same page comes back on the next try.
+        try {
+            $saved = Orboni_WC_Order_Sync::add_session($order->get_id(), $session['id']);
+        } catch (Throwable $e) {
+            Orboni_WC_Log::error(sprintf('Order %d: %s', $order->get_id(), $e->getMessage()));
+            $saved = null;
+        }
+        if (! $saved) {
+            Orboni_WC_Log::error(sprintf('Order %d: session %s was not saved with the order.', $order->get_id(), $session['id']));
 
+            return self::unavailable();
+        }
+
+        $order = $saved;
         $order->update_meta_data(self::META_SESSION, $session['id']);
-        $order->update_meta_data(self::META_SESSIONS, array_values(array_unique($known)));
         $order->update_meta_data(self::META_AMOUNT, $amount);
         $order->update_meta_data(self::META_ATTEMPT, $attempt);
         $expires = (int) ($session['expires_at'] ?? 0) ?: time() + HOUR_IN_SECONDS;
@@ -268,41 +307,41 @@ class Orboni_WC_Gateway extends WC_Payment_Gateway
             __('Buyer sent to the Orboni payment page (session %s).', 'orboni-for-woocommerce'),
             $session['id']
         ));
-        $order->save();
-        Orboni_WC_Order_Sync::schedule($order, $expires);
+        $order->save_meta_data();
+        Orboni_WC_Order_Sync::schedule($order->get_id(), $expires);
 
         Orboni_WC_Log::info(sprintf('Order %d: session %s for %s.', $order->get_id(), $session['id'], self::format_minor($amount, $currency)));
 
         return ['result' => 'success', 'redirect' => $session['url']];
     }
 
+    /** Nothing was made for the buyer to pay on. @return array<string, string> */
+    private static function unavailable()
+    {
+        wc_add_notice(__('Crypto payment is not available right now. Please try again in a minute or choose another payment method.', 'orboni-for-woocommerce'), 'error');
+
+        return ['result' => 'failure', 'redirect' => ''];
+    }
+
     /**
-     * The buyer is back on "order received": the session is read once, so
-     * the order is right even before the webhook comes (or without one).
+     * The buyer is back on "order received": its session is read (the older
+     * ones too, while none has money on it), so the order is right even
+     * before the webhook comes, or without one.
      */
-    public function on_return($order_id)
+    public static function on_return($order_id)
     {
         $order = wc_get_order($order_id);
-        if (! $order instanceof WC_Order || $order->is_paid()) {
+        $gateway = orboni_wc_gateway();
+        if (! $order instanceof WC_Order || ! $gateway || (string) $gateway->get_option('secret_key') === ''
+            || ($order->is_paid() && ! Orboni_WC_Order_Sync::unfinished($order))) {
             return;
         }
 
-        $id = (string) $order->get_meta(self::META_SESSION);
-        if ($id === '') {
-            return;
-        }
-
-        $session = (new Orboni_WC_Api((string) $this->get_option('secret_key')))->get_session($id);
-        if (is_wp_error($session)) {
-            Orboni_WC_Log::error(sprintf('Order %d: could not read session %s: %s', $order->get_id(), $id, $session->get_error_message()));
-
-            return;
-        }
-
-        Orboni_WC_Order_Sync::apply_locked($order->get_id(), $session);
-
-        $payment = (string) ($session['payment_status'] ?? '');
-        if ($payment === 'processing') {
+        $session = Orboni_WC_Order_Sync::returned($order);
+        $payment = $session ? (string) ($session['payment_status'] ?? '') : '';
+        $order = wc_get_order($order_id);
+        // Paid, and the order could not follow it yet: a later check does.
+        if ($payment === 'processing' || ($payment === 'paid' && $order instanceof WC_Order && Orboni_WC_Order_Sync::unfinished($order))) {
             echo '<p class="orboni-wc-waiting">'.esc_html__('Your payment is on its way. The order will be confirmed as soon as the network confirms the transfer — you can close this page.', 'orboni-for-woocommerce').'</p>';
         } elseif ($payment === 'held') {
             echo '<p class="orboni-wc-waiting">'.esc_html__('Your payment has arrived and the store is checking it. You will hear from the store once the order is confirmed.', 'orboni-for-woocommerce').'</p>';

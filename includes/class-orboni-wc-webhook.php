@@ -11,8 +11,9 @@ defined('ABSPATH') || exit;
  * Answers: 200 for an event taken or one that is not this store's (Orboni
  * sends every event of a project to each of its endpoints, and a non-2xx
  * would be sent again for days); 401 for a bad signature; 400 for a body that
- * is no event; 503 while the store cannot decide yet (no signing secret
- * saved, Orboni not answering, the order busy) — Orboni retries it later.
+ * is no event; 503 while the store cannot take it (no signing secret or key
+ * saved, Orboni not answering, the order busy, a step WooCommerce did not
+ * do): Orboni sends it again later.
  */
 class Orboni_WC_Webhook
 {
@@ -46,7 +47,7 @@ class Orboni_WC_Webhook
     {
         $gateway = orboni_wc_gateway();
         $secret = $gateway ? (string) $gateway->get_option('webhook_secret') : '';
-        if ($secret === '') {
+        if ($secret === '' || (string) $gateway->get_option('secret_key') === '') {
             return self::answer(503, 'not_configured');
         }
 
@@ -76,30 +77,30 @@ class Orboni_WC_Webhook
             return self::answer(200, 'ignored');
         }
 
-        $order = wc_get_order((int) $reference);
-        $known = $order instanceof WC_Order ? $order->get_meta(Orboni_WC_Gateway::META_SESSIONS) : null;
-        if (! $order instanceof WC_Order || $order->get_payment_method() !== 'orboni' || ! is_array($known) || ! in_array($id, $known, true)) {
+        $order_id = (int) $reference;
+        try {
+            $known = Orboni_WC_Order_Sync::knows($order_id, $id);
+        } catch (Throwable $e) {
+            // The order could not be read, which is not the same as none.
+            Orboni_WC_Log::error(sprintf('Webhook %s, order %d: %s', $type, $order_id, $e->getMessage()));
+
+            return self::answer(503, 'failed');
+        }
+        if (! $known) {
             Orboni_WC_Log::info(sprintf('Webhook %s for session %s: no order of this store has it.', $type, $id));
 
             return self::answer(200, 'ignored');
         }
 
-        $session = (new Orboni_WC_Api((string) $gateway->get_option('secret_key')))->get_session($id);
-        if (is_wp_error($session)) {
-            Orboni_WC_Log::error(sprintf('Webhook %s, order %d: could not read session %s back: %s', $type, $order->get_id(), $id, $session->get_error_message()));
+        [$result] = Orboni_WC_Order_Sync::sync($order_id, $id, $type, (string) ($event['id'] ?? ''));
+        Orboni_WC_Log::info(sprintf('Webhook %s, order %d: %s.', $type, $order_id, $result));
 
-            return self::answer(503, 'retry_later');
+        // Not all done: Orboni sends it again.
+        if (in_array($result, ['busy', 'unavailable', 'failed'], true)) {
+            return self::answer(503, $result);
         }
 
-        $event_id = (string) ($event['id'] ?? '');
-        $taken = Orboni_WC_Order_Sync::apply_locked($order->get_id(), $session, $type, $event_id);
-        if ($taken === null) {
-            return self::answer(503, 'busy');
-        }
-
-        Orboni_WC_Log::info(sprintf('Webhook %s, order %d: %s.', $type, $order->get_id(), $taken ? 'applied' : 'already taken'));
-
-        return self::answer(200, $taken ? 'received' : 'duplicate');
+        return self::answer(200, $result === 'applied' ? 'received' : $result);
     }
 
     private static function answer($code, $result)

@@ -6,7 +6,7 @@ use Automattic\WooCommerce\Utilities\FeaturesUtil;
  * Plugin Name:          Orboni for WooCommerce
  * Plugin URI:           https://orboni.com/docs/woocommerce
  * Description:          Accept crypto payments — USDT, USDC, BTC, ETH and more — straight to your own wallets. Orboni never holds your money.
- * Version:              1.0.0
+ * Version:              1.0.1
  * Requires at least:    6.5
  * Requires PHP:         7.4
  * Requires Plugins:     woocommerce
@@ -20,7 +20,7 @@ use Automattic\WooCommerce\Utilities\FeaturesUtil;
  */
 defined('ABSPATH') || exit;
 
-define('ORBONI_WC_VERSION', '1.0.0');
+define('ORBONI_WC_VERSION', '1.0.1');
 define('ORBONI_WC_FILE', __FILE__);
 define('ORBONI_WC_DIR', plugin_dir_path(__FILE__));
 define('ORBONI_WC_URL', plugin_dir_url(__FILE__));
@@ -45,6 +45,8 @@ function orboni_wc_init()
     require_once ORBONI_WC_DIR.'includes/class-orboni-wc-log.php';
     require_once ORBONI_WC_DIR.'includes/class-orboni-wc-api.php';
     require_once ORBONI_WC_DIR.'includes/class-orboni-wc-signature.php';
+    require_once ORBONI_WC_DIR.'includes/class-orboni-wc-lock.php';
+    require_once ORBONI_WC_DIR.'includes/class-orboni-wc-actions.php';
     require_once ORBONI_WC_DIR.'includes/class-orboni-wc-order-sync.php';
     require_once ORBONI_WC_DIR.'includes/class-orboni-wc-gateway.php';
     require_once ORBONI_WC_DIR.'includes/class-orboni-wc-webhook.php';
@@ -57,6 +59,7 @@ function orboni_wc_init()
 
     Orboni_WC_Webhook::register();
     Orboni_WC_Order_Sync::register();
+    Orboni_WC_Gateway::register();
 }
 
 // The block checkout's side of the gateway (WooCommerce 8.3+ draws checkout with blocks by default).

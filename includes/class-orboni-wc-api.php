@@ -96,6 +96,8 @@ class Orboni_WC_Api
         $type = is_array($data) && isset($data['error']['type']) ? (string) $data['error']['type'] : 'http_'.$code;
         $message = is_array($data) && isset($data['error']['message']) ? (string) $data['error']['message'] : 'Orboni answered HTTP '.$code.'.';
 
-        return new WP_Error('orboni_'.$type, $message, ['status' => $code, 'type' => $type]);
+        $param = is_array($data) && is_string($data['error']['param'] ?? null) ? $data['error']['param'] : '';
+
+        return new WP_Error('orboni_'.$type, $message, ['status' => $code, 'type' => $type, 'param' => $param]);
     }
 }
