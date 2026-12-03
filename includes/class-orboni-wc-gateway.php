@@ -46,6 +46,15 @@ class Orboni_WC_Gateway extends WC_Payment_Gateway
 
     public const META_ATTEMPT = '_orboni_attempt';
 
+    /** Orboni puts the page's own id in its place in the addresses the buyer is sent back to. */
+    public const SESSION_PLACEHOLDER = '{CHECKOUT_SESSION_ID}';
+
+    /** The payment page's back link: WooCommerce's own address for a gateway's callback. */
+    public const BACK = 'orboni_back';
+
+    /** @var array<int, array<string, mixed>> by order: the page the buyer came back from, read before "order received" is drawn */
+    private static $returned = [];
+
     public function __construct()
     {
         $this->id = 'orboni';
@@ -66,8 +75,11 @@ class Orboni_WC_Gateway extends WC_Payment_Gateway
 
     public static function register()
     {
+        // Before "order received" is drawn: the page the buyer left, while it is open, is where they go back to.
+        add_action('template_redirect', [self::class, 'on_arrival'], 1);
         // For any payment method: a buyer who went back and chose another may still have paid here.
         add_action('woocommerce_thankyou', [self::class, 'on_return'], 1);
+        add_action('woocommerce_api_'.self::BACK, [self::class, 'on_back']);
     }
 
     public function init_form_fields()
@@ -104,7 +116,7 @@ class Orboni_WC_Gateway extends WC_Payment_Gateway
                 'type' => 'password',
                 'description' => sprintf(
                     /* translators: %s: this store's webhook address */
-                    __('In your Orboni dashboard, under Developers → Webhooks, add an endpoint with the address %s and paste its signing secret (whsec_…) here. Without it orders are marked paid only when the buyer comes back to your store.', 'orboni-for-woocommerce'),
+                    __('In your Orboni dashboard, under Developers → Webhooks, add an endpoint with the address %s and paste its signing secret (whsec_…) here. Without it, orders are marked paid when the buyer comes back to your store or at the next scheduled check, which can be hours later.', 'orboni-for-woocommerce'),
                     '<code>'.esc_html(Orboni_WC_Webhook::url()).'</code>'
                 ),
                 'default' => '',
@@ -219,9 +231,10 @@ class Orboni_WC_Gateway extends WC_Payment_Gateway
         foreach (array_reverse(array_slice(Orboni_WC_Order_Sync::sessions($order), -Orboni_WC_Order_Sync::PAGES_READ)) as $id) {
             $session = $read[$id] = $api->get_session($id);
             if (is_wp_error($session)) {
-                // No such session, or no such key: another project's, which this one cannot read.
-                if (! in_array((int) (((array) $session->get_error_data())['status'] ?? 0), [401, 404], true)) {
-                    Orboni_WC_Log::error(sprintf('Order %d: could not read session %s: %s', $order->get_id(), $id, $session->get_error_message()));
+                // A page that cannot be read now (a timeout, Orboni's 5xx, a key it refuses) may
+                // have money moving on it: no second page then. Only one Orboni has not is passed.
+                if (! Orboni_WC_Api::not_found($session)) {
+                    Orboni_WC_Log::error(sprintf('Order %d: could not read session %s, so no new one is made: %s', $order->get_id(), $id, $session->get_error_message()));
 
                     return self::unavailable();
                 }
@@ -323,21 +336,172 @@ class Orboni_WC_Gateway extends WC_Payment_Gateway
         return ['result' => 'failure', 'redirect' => ''];
     }
 
+    /** Whether the order's payment may still be read back here: a key saved, and the order not paid and done with. */
+    private static function to_read($order)
+    {
+        $gateway = orboni_wc_gateway();
+
+        return $order instanceof WC_Order && $gateway && (string) $gateway->get_option('secret_key') !== ''
+            && ! ($order->is_paid() && ! Orboni_WC_Order_Sync::unfinished($order));
+    }
+
+    /**
+     * One of the order's own pages named by the address the buyer came back
+     * by (`session`, which Orboni filled in), or an empty string.
+     */
+    private static function page_left(WC_Order $order)
+    {
+        // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- which page the buyer left, matched against the order's own; the order's key is checked first.
+        $from = isset($_GET['session']) && is_string($_GET['session']) ? sanitize_text_field(wp_unslash($_GET['session'])) : '';
+
+        return in_array($from, Orboni_WC_Order_Sync::sessions($order), true) ? $from : '';
+    }
+
+    /**
+     * "Order received" asked for from a payment page (its address names the
+     * page): that page is read back and applied before anything is drawn.
+     * While it is still open with nothing or part of it paid, the buyer goes
+     * back to that same page, never to a newer one: a buyer who paid an
+     * older page is not sent to pay again on another.
+     */
+    public static function on_arrival()
+    {
+        if (! function_exists('is_order_received_page') || ! is_order_received_page()) {
+            return;
+        }
+        $order = wc_get_order(absint(get_query_var('order-received')));
+        // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- the order's own key, as WooCommerce asks it of this page.
+        $key = isset($_GET['key']) && is_string($_GET['key']) ? sanitize_text_field(wp_unslash($_GET['key'])) : '';
+        if (! $order instanceof WC_Order || $key === '' || ! hash_equals((string) $order->get_order_key(), $key) || ! self::to_read($order)) {
+            return;
+        }
+        $id = self::page_left($order);
+        if ($id === '') {
+            return;
+        }
+
+        [$result, $session] = Orboni_WC_Order_Sync::sync($order->get_id(), $id);
+        if ($session === null) {
+            return;
+        }
+        self::$returned[$order->get_id()] = $session;
+        $order = wc_get_order($order->get_id());
+        $payment = (string) ($session['payment_status'] ?? '');
+        // Nothing paid on it while the order knows of no money elsewhere, or only part, which the page asks the rest of.
+        if ($result === 'applied' && $order instanceof WC_Order && ! $order->is_paid() && self::reusable($session)
+            && (($payment === 'unpaid' && $order->has_status(['pending', 'failed'])) || ($payment === 'partially_paid' && $order->has_status(['pending', 'failed', 'on-hold'])))) {
+            self::redirect_to($session['url']);
+        }
+    }
+
+    /**
+     * The payment page's back link (`/wc-api/orboni_back/`, with the order,
+     * its key and the page). That page is read back, and closed at Orboni
+     * while it is open with nothing paid, so nothing arrives on it later;
+     * no other page is. Then, as before: the checkout, whose cart is still
+     * full, or the order's own pay page for an order made in the admin; the
+     * order's page when it is paid, or money is on its way. A page part
+     * paid sends the buyer back to it while it asks for the rest, and to
+     * the order's page once it does not: the checkout would make a new
+     * order and a page for the whole amount beside the money already sent.
+     */
+    public static function on_back()
+    {
+        // phpcs:disable WordPress.Security.NonceVerification.Recommended -- a link from Orboni's payment page; the order's own key checks it.
+        $order = wc_get_order(isset($_GET['order_id']) && is_string($_GET['order_id']) ? absint(wp_unslash($_GET['order_id'])) : 0);
+        $key = isset($_GET['key']) && is_string($_GET['key']) ? sanitize_text_field(wp_unslash($_GET['key'])) : '';
+        // phpcs:enable WordPress.Security.NonceVerification.Recommended
+        nocache_headers();
+        if (! $order instanceof WC_Order || $key === '' || ! hash_equals((string) $order->get_order_key(), $key)) {
+            wp_safe_redirect(wc_get_checkout_url(), 303);
+            exit;
+        }
+
+        $order_id = $order->get_id();
+        $id = self::page_left($order) ?: (string) $order->get_meta(self::META_SESSION);
+        $session = null;
+        if ($id !== '' && self::to_read($order)) {
+            $gateway = orboni_wc_gateway();
+            $api = new Orboni_WC_Api($gateway ? (string) $gateway->get_option('secret_key') : '');
+            [$result, $session] = Orboni_WC_Order_Sync::sync($order_id, $id);
+            if ($result === 'busy') {
+                // The webhook is applying it: read only to know where the buyer goes.
+                $read = $api->get_session($id);
+                $session = is_wp_error($read) ? null : $read;
+            }
+            if ($result === 'applied' && ($session['status'] ?? '') === 'open' && ($session['payment_status'] ?? '') === 'unpaid') {
+                $closed = $api->expire_session($id);
+                if (is_wp_error($closed)) {
+                    Orboni_WC_Log::error(sprintf('Order %d: the buyer went back, but session %s could not be closed: %s', $order_id, $id, $closed->get_error_message()));
+                } else {
+                    // Paid in the meantime, it is answered as it is: the order follows that.
+                    [, $read] = Orboni_WC_Order_Sync::sync($order_id, $id);
+                    $session = $read !== null ? $read : $closed;
+                    // Orboni answers a page it would not close as it is: only closed_at says it was.
+                    if (! empty($closed['closed_at'])) {
+                        $order->add_order_note(sprintf(
+                            /* translators: %s: Orboni checkout session id */
+                            __('The buyer went back from the Orboni payment page (session %s), which was closed, so it can no longer be paid.', 'orboni-for-woocommerce'),
+                            $id
+                        ));
+                    }
+                }
+            }
+        }
+
+        $order = wc_get_order($order_id);
+        $payment = is_array($session) ? (string) ($session['payment_status'] ?? '') : '';
+        if ($order instanceof WC_Order && ! $order->is_paid() && $payment === 'partially_paid' && self::reusable($session)) {
+            // That page asks for the rest.
+            self::redirect_to($session['url']);
+        }
+        if ($order instanceof WC_Order && ($order->is_paid() || in_array($payment, ['processing', 'partially_paid', 'held', 'paid'], true))) {
+            wp_safe_redirect($order->get_checkout_order_received_url(), 303);
+            exit;
+        }
+        wp_safe_redirect($order instanceof WC_Order ? self::choose_again_url($order) : wc_get_checkout_url(), 303);
+        exit;
+    }
+
+    /** Where a buyer chooses another way to pay: the checkout, whose cart is still full, or the order's own pay page for an order made in the admin. */
+    private static function choose_again_url(WC_Order $order)
+    {
+        return in_array($order->get_created_via(), ['checkout', 'store-api'], true)
+            ? wc_get_checkout_url()
+            : $order->get_checkout_payment_url();
+    }
+
+    /** To Orboni's payment page: its host is allowed for this one redirect. */
+    private static function redirect_to($url)
+    {
+        $host = (string) wp_parse_url($url, PHP_URL_HOST);
+        add_filter('allowed_redirect_hosts', static function ($hosts) use ($host) {
+            $hosts[] = $host;
+
+            return $hosts;
+        });
+
+        wp_safe_redirect($url, 303);
+        exit;
+    }
+
     /**
      * The buyer is back on "order received": its session is read (the older
      * ones too, while none has money on it), so the order is right even
-     * before the webhook comes, or without one.
+     * before the webhook comes, or without one. The page the buyer came
+     * back from was read already, when the address named it.
      */
     public static function on_return($order_id)
     {
         $order = wc_get_order($order_id);
-        $gateway = orboni_wc_gateway();
-        if (! $order instanceof WC_Order || ! $gateway || (string) $gateway->get_option('secret_key') === ''
-            || ($order->is_paid() && ! Orboni_WC_Order_Sync::unfinished($order))) {
+        if (! self::to_read($order)) {
             return;
         }
 
-        $session = Orboni_WC_Order_Sync::returned($order);
+        $session = self::$returned[(int) $order_id] ?? null;
+        if ($session === null || ! Orboni_WC_Order_Sync::has_money($session)) {
+            $session = Orboni_WC_Order_Sync::returned($order);
+        }
         $payment = $session ? (string) ($session['payment_status'] ?? '') : '';
         $order = wc_get_order($order_id);
         // Paid, and the order could not follow it yet: a later check does.
@@ -365,12 +529,13 @@ class Orboni_WC_Gateway extends WC_Payment_Gateway
             'client_reference_id' => (string) $order->get_id(),
             'customer_email' => is_email($email) ? $email : null,
             'locale' => str_replace('_', '-', determine_locale()),
-            'success_url' => $this->get_return_url($order),
-            // Back to choose another way to pay: the checkout, whose cart is still full,
-            // or the order's own pay page for an order made in the admin.
-            'cancel_url' => in_array($order->get_created_via(), ['checkout', 'store-api'], true)
-                ? wc_get_checkout_url()
-                : $order->get_checkout_payment_url(),
+            // Orboni puts the page's own id in place of the placeholder: the buyer comes back to the page they left.
+            'success_url' => self::with_page($this->get_return_url($order)),
+            // Back to choose another way to pay, through on_back(), which closes that page.
+            'cancel_url' => self::with_page(add_query_arg([
+                'order_id' => (string) $order->get_id(),
+                'key' => rawurlencode((string) $order->get_order_key()),
+            ], WC()->api_request_url(self::BACK))),
             'metadata' => [
                 'woocommerce_order_id' => (string) $order->get_id(),
                 'woocommerce_order_number' => (string) $order->get_order_number(),
@@ -381,6 +546,12 @@ class Orboni_WC_Gateway extends WC_Payment_Gateway
         return array_filter($body, static function ($value) {
             return $value !== null && $value !== '';
         });
+    }
+
+    /** The address with the page's placeholder, added as it is: its braces are what Orboni looks for. */
+    private static function with_page($url)
+    {
+        return $url.(strpos((string) $url, '?') === false ? '?' : '&').'session='.self::SESSION_PLACEHOLDER;
     }
 
     /** "Blue mug × 2, Tea" — what the payment page shows as the purchase. */

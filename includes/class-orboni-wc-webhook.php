@@ -99,6 +99,10 @@ class Orboni_WC_Webhook
         if (in_array($result, ['busy', 'unavailable', 'failed'], true)) {
             return self::answer(503, $result);
         }
+        if (in_array($result, ['none', 'gone'], true)) {
+            // No such order, or Orboni has no such session for this key: never more so.
+            return self::answer(200, 'ignored');
+        }
 
         return self::answer(200, $result === 'applied' ? 'received' : $result);
     }

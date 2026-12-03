@@ -6,7 +6,7 @@ use Automattic\WooCommerce\Utilities\FeaturesUtil;
  * Plugin Name:          Orboni for WooCommerce
  * Plugin URI:           https://orboni.com/docs/woocommerce
  * Description:          Accept crypto payments — USDT, USDC, BTC, ETH and more — straight to your own wallets. Orboni never holds your money.
- * Version:              1.0.1
+ * Version:              1.0.2
  * Requires at least:    6.5
  * Requires PHP:         7.4
  * Requires Plugins:     woocommerce
@@ -20,7 +20,7 @@ use Automattic\WooCommerce\Utilities\FeaturesUtil;
  */
 defined('ABSPATH') || exit;
 
-define('ORBONI_WC_VERSION', '1.0.1');
+define('ORBONI_WC_VERSION', '1.0.2');
 define('ORBONI_WC_FILE', __FILE__);
 define('ORBONI_WC_DIR', plugin_dir_path(__FILE__));
 define('ORBONI_WC_URL', plugin_dir_url(__FILE__));
