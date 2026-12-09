@@ -17,13 +17,20 @@ defined('ABSPATH') || exit;
  *   orders WooCommerce completes itself);
  * - on its way (processing), short of the amount (partially_paid) or held
  *   for the merchant's review (held) → on hold, with what happened; if that
- *   payment is gone, back to pending;
+ *   payment is gone, back to pending, with a note and one email to the
+ *   site's admin;
  * - expired with nothing paid → cancelled, if it is still the order's own
  *   session, it ran out by itself (not closed by its back link) and the
  *   order still waits for it; a payment that arrives late then pays it;
  * - cancelled otherwise (an admin, WooCommerce's time limit, the buyer), in
  *   the trash or deleted for good → its pages that can still be paid, with
  *   no money on its way, are closed at Orboni ({@see close_pages()});
+ * - paid (by one of its pages, another gateway or by hand) → its other pages
+ *   that nobody may be paying are closed at Orboni once the request ends
+ *   ({@see close_later()}); money held or part paid on one of them is noted,
+ *   with one email ({@see money_elsewhere()});
+ * - a paid order set back to a status that waits, or cancelled, by a stale
+ *   order screen or another change → a note and one email ({@see set_back()});
  * - a paid order is taken back to on hold only when Orboni says money that
  *   paid it left the chain: the webhook says it (`payment_reversed`), and so
  *   does the session (`review_reason`), in case that was lost. Paid in full
@@ -50,6 +57,32 @@ class Orboni_WC_Order_Sync
 
     /** "yes" for an order put on hold here, for a payment: one that waits for a bank transfer is not ours to move. */
     public const META_HELD = '_orboni_held';
+
+    /** What the site's admin was emailed about, by reason: each reason once. */
+    public const META_ALERTED = '_orboni_alerted';
+
+    /** The pages the back link left open for the coin chosen on them, said once each. */
+    public const META_SPARED = '_orboni_spared';
+
+    /**
+     * An options row per close a busy request could not do, named with the
+     * order and a token of its own (`orboni_wc_close_{order}_{token}`): a row
+     * each, added and deleted by its name, never a list read and written
+     * again, where two requests would lose one. The next read-back closes it.
+     */
+    public const CLOSE_OPTION = 'orboni_wc_close_';
+
+    /** The pages a webhook's request kept to close, closed apart from it (Action Scheduler's async action): its answer never waits on Orboni. */
+    public const CLOSE_HOOK = 'orboni_wc_close_kept';
+
+    /** Seconds after its end that a page with a coin chosen is spared from a cancel that is not the store's own: a transfer sent from an exchange may take that long to be seen. */
+    private const COIN_SECONDS = 3600;
+
+    /** The pages a cancel left open for the coin chosen on them, by page, with their end: a read-back closes each an hour after it ({@see close_spared()}). */
+    public const META_CANCEL_SPARED = '_orboni_cancel_spared';
+
+    /** Whether an action of Action Scheduler's is running in this request ({@see by_store()}). */
+    private static $in_queue = false;
 
     public const REVERSED = 'checkout.session.payment_reversed';
 
@@ -127,10 +160,40 @@ class Orboni_WC_Order_Sync
     /** @var array<int, true> the orders whose pages this request has closed already: trashing or deleting one can tell it twice */
     private static $closing = [];
 
+    /** @var array<int, true> the paid orders whose other pages are closed once the request ends */
+    private static $later = [];
+
+    /** @var array<int, true> the paid orders whose other pages were kept in this request, to be closed apart from it */
+    private static $queued = [];
+
+    /** @var bool whether this request is a webhook's, which Orboni waits for: nothing here asks Orboni anything more */
+    private static $answering = false;
+
+    /** @var bool */
+    private static $hooked = false;
+
+    /** @var array<string, true> the changes of a paid order said in this request: told by two hooks where orders are posts, said once */
+    private static $set_back = [];
+
+    /** The statuses an order paid is never said to be set back from: it was not paid there. */
+    private const NOT_PAID = ['pending', 'on-hold', 'failed', 'cancelled', 'refunded', 'trash', 'draft', 'auto-draft', 'checkout-draft', 'new'];
+
     public static function register()
     {
         add_action(self::CHECK_HOOK, [self::class, 'check']);
+        add_action(self::CLOSE_HOOK, [self::class, 'close_queued']);
+        // A paid order set back, as an order screen opened before the payment and saved after it does.
+        add_action('woocommerce_order_status_changed', [self::class, 'set_back'], 10, 4);
+        // Where orders are posts, the order screen's save sets the post's status itself before WooCommerce's, which then tells nothing.
+        add_action('transition_post_status', [self::class, 'post_status'], 10, 3);
+        // Paid, through one of its pages, another gateway or by hand: its other pages are closed once the request ends.
+        add_action('woocommerce_order_status_changed', [self::class, 'completed'], 10, 4);
+        add_action('woocommerce_order_status_changed', [self::class, 'taken_up'], 10, 3);
         add_filter('woocommerce_cancel_unpaid_order', [self::class, 'keep_unpaid'], 10, 2);
+        // An action of Action Scheduler's running (its runner may carry an admin's cookies): {@see by_store()}.
+        add_action('action_scheduler_begin_execute', [self::class, 'in_queue']);
+        add_action('action_scheduler_after_execute', [self::class, 'out_of_queue']);
+        add_action('action_scheduler_failed_execution', [self::class, 'out_of_queue']);
         // However it was cancelled: by an admin, WooCommerce's own time limit, the buyer or another plugin.
         add_action('woocommerce_order_status_cancelled', [self::class, 'cancelled'], 10, 2);
         // The trash sets no status of its own: WooCommerce's way (its orders list where they have their own
@@ -485,7 +548,7 @@ class Orboni_WC_Order_Sync
         }
     }
 
-    /** A scheduled read-back: the order's pages, the oldest first. */
+    /** A scheduled read-back: the order's pages, the oldest first; then the pages a busy request kept to close. */
     public static function check($order_id)
     {
         $gateway = orboni_wc_gateway();
@@ -497,6 +560,460 @@ class Orboni_WC_Order_Sync
         foreach (array_slice(self::sessions($order), -self::PAGES_READ) as $id) {
             self::sync($order->get_id(), $id);
         }
+        self::close_kept($order->get_id());
+        self::close_spared($order->get_id());
+    }
+
+    /**
+     * Paid, whoever paid it: one of its pages, another gateway, an admin.
+     * Its other pages are closed once the request ends.
+     *
+     * @param  int  $order_id
+     * @param  string  $from
+     * @param  string  $to
+     * @param  WC_Order|null  $order
+     */
+    public static function completed($order_id, $from, $to, $order = null)
+    {
+        $paid = (array) wc_get_is_paid_statuses();
+        if (in_array((string) $to, $paid, true) && ! in_array((string) $from, $paid, true)) {
+            self::close_later((int) $order_id, $order instanceof WC_Order ? $order : null);
+        }
+    }
+
+    /**
+     * The order's pages that nobody may be paying ({@see untouched()}),
+     * closed at Orboni apart from the request that paid it, under the
+     * order's lock: all but the page that paid it. Never a page with money
+     * on its way, a coin chosen on it, or past its time: a second payment on
+     * one of those is said ("paid as well"), with an email.
+     *
+     * A webhook's request asks Orboni nothing more (Orboni waits five
+     * seconds for its answer, and counts the ones it does not get): the
+     * pages are kept as a row ({@see CLOSE_OPTION}) and closed by an action
+     * of their own ({@see CLOSE_HOOK}). Any other request closes them once
+     * what it printed is sent ({@see close_at_end()}).
+     *
+     * @param  WC_Order|null  $order  as the caller has it
+     */
+    public static function close_later($order_id, $order = null)
+    {
+        $order_id = (int) $order_id;
+        $gateway = orboni_wc_gateway();
+        // Not while no key is saved, nor for another gateway's order: nothing of Orboni's to close.
+        if ($order_id <= 0 || ! $gateway || (string) $gateway->get_option('secret_key') === '') {
+            return;
+        }
+        $order = $order instanceof WC_Order ? $order : wc_get_order($order_id);
+        if (! $order instanceof WC_Order || self::sessions($order) === [] || isset(self::$later[$order_id]) || isset(self::$queued[$order_id])) {
+            return;
+        }
+        if (self::$answering) {
+            self::$queued[$order_id] = true;
+            if (self::keep_close($order_id)) {
+                self::queue_close($order_id);
+            }
+
+            return;
+        }
+        if (! self::$hooked) {
+            self::$hooked = true;
+            // After WordPress has sent what the request printed (at 1).
+            add_action('shutdown', [self::class, 'close_at_end'], 1000);
+        }
+        self::$later[$order_id] = true;
+    }
+
+    /** This request is a webhook's: what it would close is kept and closed apart from it ({@see close_later()}). */
+    public static function answering()
+    {
+        self::$answering = true;
+    }
+
+    /**
+     * The request ends, its answer sent (where PHP's server lets the
+     * connection go before the script ends): the paid orders' other pages,
+     * each order under its lock. When another request holds one, a row of
+     * its own is kept ({@see CLOSE_OPTION}), and the next read-back closes
+     * them.
+     */
+    public static function close_at_end()
+    {
+        $todo = array_keys(self::$later);
+        self::$later = [];
+        if ($todo === []) {
+            return;
+        }
+        self::let_go();
+        foreach ($todo as $order_id) {
+            $lock = 'orboni_wc_lock_'.$order_id;
+            if (! Orboni_WC_Lock::take($lock)) {
+                if (self::keep_close($order_id)) {
+                    try {
+                        self::add_check($order_id, time() + self::CHECK_AGAIN * MINUTE_IN_SECONDS);
+                        Orboni_WC_Log::info(sprintf('Order %d: busy, so its other pages are closed by the next check.', $order_id));
+                    } catch (Throwable $e) {
+                        Orboni_WC_Log::error(sprintf('Order %d: its pages to close are kept, but no check could be scheduled for them: %s', $order_id, $e->getMessage()));
+                    }
+                }
+
+                continue;
+            }
+            try {
+                self::close_what($order_id);
+            } catch (Throwable $e) {
+                Orboni_WC_Log::error(sprintf('Order %d: its other pages were not closed: %s', $order_id, $e->getMessage()));
+            } finally {
+                Orboni_WC_Lock::release($lock);
+            }
+        }
+    }
+
+    /**
+     * The answer sent and the connection let go before anything is asked of
+     * Orboni, where PHP's server can (WooCommerce's own way, in its
+     * `close_http_connection()`): the session written, the request kept
+     * running after the browser leaves, then the server told the answer is
+     * complete, or what is printed pushed out.
+     */
+    private static function let_go()
+    {
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            session_write_close();
+        }
+        ignore_user_abort(true);
+        if (function_exists('fastcgi_finish_request')) {
+            fastcgi_finish_request();
+        } elseif (function_exists('litespeed_finish_request')) {
+            litespeed_finish_request();
+        } else {
+            flush();
+        }
+    }
+
+    /**
+     * A row of its own, so a read-back or the action closes the order's
+     * pages: a token of its own, so rows are deleted by their name, one at a
+     * time.
+     *
+     * @return bool whether it was kept
+     */
+    private static function keep_close($order_id)
+    {
+        global $wpdb;
+
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- a row of its own, past any cache, as the order's lock is.
+        $kept = $wpdb->query($wpdb->prepare("INSERT INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')", self::CLOSE_OPTION.(int) $order_id.'_'.wp_generate_password(12, false), (string) time()));
+        if (! $kept) {
+            Orboni_WC_Log::error(sprintf('Order %d: its other pages to close could not be kept (%s), so they are left open until they run out.', $order_id, (string) $wpdb->last_error));
+
+            return false;
+        }
+
+        return true;
+    }
+
+    /** The action that closes what a webhook's request kept, run apart from it; the next read-back does it otherwise. */
+    private static function queue_close($order_id)
+    {
+        $args = ['order_id' => (int) $order_id];
+        try {
+            if (! as_has_scheduled_action(self::CLOSE_HOOK, $args, self::CHECK_GROUP)) {
+                as_enqueue_async_action(self::CLOSE_HOOK, $args, self::CHECK_GROUP);
+            }
+        } catch (Throwable $e) {
+            Orboni_WC_Log::error(sprintf('Order %d: the close of its other pages could not be queued, so the next check does it: %s', $order_id, $e->getMessage()));
+        }
+    }
+
+    /** Action Scheduler's: the pages a webhook's request kept to close. */
+    public static function close_queued($order_id)
+    {
+        $gateway = orboni_wc_gateway();
+        if ($gateway && (string) $gateway->get_option('secret_key') !== '') {
+            self::close_kept((int) $order_id);
+        }
+    }
+
+    /** @return list<string> the rows a busy request kept to close the order's pages */
+    public static function kept($order_id)
+    {
+        global $wpdb;
+
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- see close_at_end().
+        return array_values(array_map('strval', (array) $wpdb->get_col($wpdb->prepare("SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE %s ORDER BY option_id", $wpdb->esc_like(self::CLOSE_OPTION.(int) $order_id.'_').'%'))));
+    }
+
+    /**
+     * The pages a busy request kept to close, closed now, under the order's
+     * lock, the order paid or not. Only the rows read before the close are
+     * deleted, once it is done: one another request adds meanwhile stays for
+     * the next read-back, and so do they all when the close fails.
+     */
+    private static function close_kept($order_id)
+    {
+        global $wpdb;
+
+        if (self::kept($order_id) === []) {
+            return;
+        }
+        $lock = 'orboni_wc_lock_'.$order_id;
+        if (! Orboni_WC_Lock::take($lock)) {
+            self::check_again($order_id);
+
+            return;
+        }
+        $failed = false;
+        try {
+            $rows = self::kept($order_id);
+            if ($rows !== []) {
+                self::close_what($order_id);
+                foreach ($rows as $name) {
+                    // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- see close_at_end().
+                    $wpdb->query($wpdb->prepare("DELETE FROM {$wpdb->options} WHERE option_name = %s", $name));
+                }
+            }
+        } catch (Throwable $e) {
+            $failed = true;
+            Orboni_WC_Log::error(sprintf('Order %d: pages kept to close were not closed, so they stay kept: %s', $order_id, $e->getMessage()));
+        } finally {
+            Orboni_WC_Lock::release($lock);
+        }
+        if ($failed) {
+            self::check_again($order_id);
+        }
+    }
+
+    /**
+     * Each page of a paid order but the one that paid it, that nobody may be
+     * paying as Orboni shows it now, closed. A page last applied as paid or
+     * run out is final at Orboni, and not asked about. Asked once each, with
+     * a short wait, as when an order is cancelled.
+     *
+     * @throws RuntimeException when the order could not be read
+     */
+    private static function close_what($order_id)
+    {
+        $gateway = orboni_wc_gateway();
+        $secret = $gateway ? (string) $gateway->get_option('secret_key') : '';
+        $order = $secret !== '' ? self::fresh($order_id) : null;
+        if (! $order) {
+            return;
+        }
+        $paid_by = self::paid_by($order);
+        $states = self::states($order);
+        $api = new Orboni_WC_Api($secret, true);
+        foreach (array_slice(self::sessions($order), -self::PAGES_READ) as $id) {
+            $was = explode(':', (string) ($states[$id] ?? ''))[0];
+            if ($id === $paid_by || $was === 'complete' || $was === 'expired') {
+                continue;
+            }
+            $session = $api->get_session($id);
+            if (is_wp_error($session)) {
+                if (! Orboni_WC_Api::not_found($session)) {
+                    Orboni_WC_Log::error(sprintf('Order %d: session %s could not be read to close it: %s', $order_id, $id, $session->get_error_message()));
+                    $order->add_order_note(sprintf(
+                        /* translators: %s: Orboni checkout session id */
+                        __('This order is paid, but its Orboni payment page %s could not be read, so it was not closed. Check it in the Orboni dashboard, and close it there unless a payment is on its way on it.', 'orboni-for-woocommerce'),
+                        $id
+                    ));
+                }
+
+                continue;
+            }
+            if (! self::untouched($order, $session)) {
+                continue;
+            }
+            $closed = $api->expire_session($id);
+            if (is_wp_error($closed)) {
+                if (! Orboni_WC_Api::not_found($closed)) {
+                    Orboni_WC_Log::error(sprintf('Order %d: session %s could not be closed: %s', $order_id, $id, $closed->get_error_message()));
+                    $order->add_order_note(sprintf(
+                        /* translators: %s: Orboni checkout session id */
+                        __('This order is paid, but its Orboni payment page %s could not be closed. Close it in the Orboni dashboard unless a payment is on its way on it.', 'orboni-for-woocommerce'),
+                        $id
+                    ));
+                }
+
+                continue;
+            }
+            // Orboni answers a page it would not close as it is: only closed_at says it was.
+            if (! empty($closed['closed_at'])) {
+                Orboni_WC_Log::info(sprintf('Order %d: paid, so session %s was closed.', $order_id, $id));
+                $order->add_order_note(sprintf(
+                    /* translators: %s: Orboni checkout session id */
+                    __('This order is paid, so its Orboni payment page %s, where nothing was paid and no coin was chosen, was closed: it can no longer be paid as well.', 'orboni-for-woocommerce'),
+                    $id
+                ));
+            }
+        }
+    }
+
+    /**
+     * A paid order moved by someone else to a status that waits for a
+     * payment, or cancelled: an order screen opened before the payment and
+     * saved after it sets back the status it showed, and only that save is
+     * said to be one; another change (another plugin, an update on purpose)
+     * is said to be one. Nothing is changed back: a note says so, and the
+     * site's admin gets one email. Not Refunded or the trash, which nobody
+     * sets by mistake, and not this plugin's own change after money left the
+     * chain, made while its step says so.
+     *
+     * @param  int  $order_id
+     * @param  string  $from
+     * @param  string  $to
+     * @param  WC_Order|null  $order
+     */
+    public static function set_back($order_id, $from, $to, $order = null)
+    {
+        $order_id = (int) $order_id;
+        $from = (string) $from;
+        $to = (string) $to;
+        if (! in_array($to, ['pending', 'on-hold', 'failed', 'cancelled'], true) || in_array($from, self::NOT_PAID, true) || isset(self::$set_back[$order_id.':'.$to])) {
+            return;
+        }
+        try {
+            $order = self::fresh($order_id);
+            $paid_by = $order ? self::paid_by($order) : '';
+            if ($paid_by === '' || self::progress($order)['step'] !== self::PAID) {
+                return;
+            }
+            self::$set_back[$order_id.':'.$to] = true;
+            // WooCommerce's order screen, saved. Where orders have their own tables, inside its save; where they are
+            // posts, WordPress's own save of post.php sets it first. It posts the status it was opened with: another
+            // one than the order had means it was opened before the payment, and sets back what it showed.
+            $screen = doing_action('woocommerce_process_shop_order_meta') || (is_admin() && did_action('load-post.php'));
+            $shown = $screen ? self::shown_status() : '';
+            if ($screen && $shown !== '' && $shown !== $from) {
+                $text = sprintf(
+                    /* translators: 1: Orboni checkout session id, 2: the order's new status, e.g. "Pending payment", 3: the status it had, e.g. "Processing", 4: the status its screen showed, e.g. "Pending payment" */
+                    __('This order was paid with crypto (Orboni payment page %1$s), and its status has just been changed to %2$s by its screen, which was opened while the order was %4$s, before the payment, and saved after it. If that was not meant, set it back to %3$s, with Orboni as its payment method and %1$s as its transaction ID: that screen saves those as it showed them too.', 'orboni-for-woocommerce'),
+                    $paid_by,
+                    wc_get_order_status_name($to),
+                    wc_get_order_status_name($from),
+                    wc_get_order_status_name($shown)
+                );
+            } elseif ($screen) {
+                $text = sprintf(
+                    /* translators: 1: Orboni checkout session id, 2: the order's new status, e.g. "On hold" */
+                    __('This order was paid with crypto (Orboni payment page %1$s), and its status has just been changed to %2$s on its screen.', 'orboni-for-woocommerce'),
+                    $paid_by,
+                    wc_get_order_status_name($to)
+                );
+            } else {
+                $text = sprintf(
+                    /* translators: 1: Orboni checkout session id, 2: the order's new status, e.g. "Pending payment", 3: the status it had, e.g. "Processing" */
+                    __('This order was paid with crypto (Orboni payment page %1$s), and its status has just been changed to %2$s by another change than its screen (another plugin, or a change made on purpose). Check that it should not be %3$s.', 'orboni-for-woocommerce'),
+                    $paid_by,
+                    wc_get_order_status_name($to),
+                    wc_get_order_status_name($from)
+                );
+            }
+            $order->add_order_note($text);
+            self::alert($order, 'set_back:'.$paid_by.':'.$to, $text);
+        } catch (Throwable $e) {
+            // A listener of WooCommerce's: the change itself goes on.
+            Orboni_WC_Log::error(sprintf('Order %d: set to %s after it was paid, but that could not be noted: %s', $order_id, $to, $e->getMessage()));
+        }
+    }
+
+    /**
+     * The status the order's screen was opened with, as it posts it:
+     * WooCommerce's own field where orders have their own tables, WordPress's
+     * where they are posts. Without `wc-`; an empty string when it posts none.
+     */
+    private static function shown_status()
+    {
+        $shown = '';
+        // phpcs:disable WordPress.Security.NonceVerification.Missing -- read inside the order screen's own save, which checked its nonce first.
+        if (isset($_POST['original_order_status']) && is_string($_POST['original_order_status'])) {
+            $shown = sanitize_key(wp_unslash($_POST['original_order_status']));
+        } elseif (isset($_POST['original_post_status']) && is_string($_POST['original_post_status'])) {
+            $shown = sanitize_key(wp_unslash($_POST['original_post_status']));
+        }
+        // phpcs:enable WordPress.Security.NonceVerification.Missing
+
+        return (string) preg_replace('/^wc-/', '', $shown);
+    }
+
+    /**
+     * An order's post status changed, where orders are posts: WordPress's
+     * own save of the order screen writes the status the screen was opened
+     * with before WooCommerce's save, which then sees no change to tell.
+     *
+     * @param  string  $new
+     * @param  string  $old
+     * @param  WP_Post  $post
+     */
+    public static function post_status($new, $old, $post)
+    {
+        if (! $post instanceof WP_Post || $new === $old || $post->post_type !== 'shop_order' || OrderUtil::custom_orders_table_usage_is_enabled()) {
+            return;
+        }
+        self::set_back((int) $post->ID, (string) preg_replace('/^wc-/', '', (string) $old), (string) preg_replace('/^wc-/', '', (string) $new));
+        self::taken_up((int) $post->ID, (string) preg_replace('/^wc-/', '', (string) $old), (string) preg_replace('/^wc-/', '', (string) $new));
+    }
+
+    /**
+     * Out of Cancelled (paid on such a page, or taken up again by hand): the
+     * pages that cancel left open for their coin are no longer its to close
+     * ({@see close_spared()}). Cancelled again later, as one whose page ran
+     * out, it keeps its page for a late payment, as any such order does.
+     */
+    public static function taken_up($order_id, $from, $to)
+    {
+        if ((string) $from !== 'cancelled' || (string) $to === 'cancelled') {
+            return;
+        }
+        try {
+            $order = self::fresh((int) $order_id);
+            if ($order && $order->get_meta(self::META_CANCEL_SPARED)) {
+                self::save((int) $order_id, [self::META_CANCEL_SPARED => []]);
+            }
+        } catch (Throwable $e) {
+            // A listener of WooCommerce's: the change itself goes on, and close_spared() checks the status again.
+            Orboni_WC_Log::error(sprintf('Order %d: the pages its cancel left open could not be let go: %s', (int) $order_id, $e->getMessage()));
+        }
+    }
+
+    /**
+     * An email to the site's admin address, once an order and reason: what
+     * needs their attention, and the order's screen.
+     *
+     * @return bool whether it was sent now
+     */
+    private static function alert(WC_Order $order, $reason, $text)
+    {
+        $order_id = $order->get_id();
+        $fresh = self::fresh($order_id);
+        $alerted = $fresh ? $fresh->get_meta(self::META_ALERTED) : [];
+        $alerted = is_array($alerted) ? array_values(array_filter($alerted, 'is_string')) : [];
+        if (in_array($reason, $alerted, true)) {
+            return false;
+        }
+        $alerted[] = $reason;
+        self::save($order_id, [self::META_ALERTED => $alerted]);
+
+        try {
+            wp_mail((string) get_option('admin_email'), sprintf(
+                /* translators: 1: store name, 2: order number */
+                __('[%1$s] A crypto payment needs your attention: order %2$s', 'orboni-for-woocommerce'),
+                wp_specialchars_decode((string) get_bloginfo('name'), ENT_QUOTES),
+                $order->get_order_number()
+            ), $text."\n\n".sprintf(
+                /* translators: %s: the order's screen in the admin */
+                __('The order: %s', 'orboni-for-woocommerce'),
+                $order->get_edit_order_url()
+            )."\n");
+        } catch (Throwable $e) {
+            // Another plugin's mailer: the note says it all the same.
+            Orboni_WC_Log::error(sprintf('Order %d: the email to the site\'s admin failed: %s', $order_id, $e->getMessage()));
+
+            return false;
+        }
+        Orboni_WC_Log::info(sprintf('Order %d: the site\'s admin was emailed (%s).', $order_id, $reason));
+
+        return true;
     }
 
     /**
@@ -514,7 +1031,8 @@ class Orboni_WC_Order_Sync
         if (! $order instanceof WC_Order) {
             return $cancel;
         }
-        if (self::unfinished($order)) {
+        // Paid, or its payment being recorded. Paid and then set back to pending (a stale order screen) is still paid.
+        if (self::unfinished($order) || self::progress($order)['step'] === self::PAID) {
             return false;
         }
         $expires = $order->get_payment_method() === 'orboni' ? (int) $order->get_meta(self::META_EXPIRES) : 0;
@@ -540,7 +1058,9 @@ class Orboni_WC_Order_Sync
         }
         $order = $order instanceof WC_Order ? $order : wc_get_order($order_id);
         if ($order instanceof WC_Order) {
-            self::close_pages($order, 'cancelled', true);
+            // The store's own cancel (its screens, its list, its API): as it is. The buyer's, WooCommerce's time
+            // limit's or another plugin's spares a page a coin was chosen on for a while ({@see coin_waits()}).
+            self::close_pages($order, 'cancelled', true, self::by_store());
         }
     }
 
@@ -640,10 +1160,16 @@ class Orboni_WC_Order_Sync
      * LATE_HOURS ago, is not asked about: a bulk action on old orders sends
      * nothing to Orboni.
      *
+     * A cancel that is not the store's own (the buyer's, WooCommerce's time
+     * limit, another plugin's work) leaves a page with a coin chosen on it
+     * open while it is open and for an hour after its end: the buyer may
+     * have sent the payment from an exchange. A note says so.
+     *
      * @param  string  $why  for the log: "cancelled", "in the trash" or "deleted"
      * @param  bool  $noted  whether the order takes notes: not while it is deleted
+     * @param  bool  $by_store  whether someone who manages the store's orders did it
      */
-    private static function close_pages(WC_Order $order, $why, $noted)
+    private static function close_pages(WC_Order $order, $why, $noted, $by_store = true)
     {
         $order_id = $order->get_id();
         $gateway = orboni_wc_gateway();
@@ -656,6 +1182,7 @@ class Orboni_WC_Order_Sync
         $api = new Orboni_WC_Api($secret, true);
         $states = self::states($order);
         $ended = (int) $order->get_meta(self::META_EXPIRES) < time() - self::LATE_HOURS * HOUR_IN_SECONDS;
+        $spared = [];
         foreach (array_slice(self::sessions($order), -self::PAGES_READ) as $id) {
             $seen = (string) ($states[$id] ?? '');
             $was = explode(':', $seen)[0];
@@ -680,6 +1207,12 @@ class Orboni_WC_Order_Sync
 
                     continue;
                 }
+                if (! self::belongs($order, $session)) {
+                    // Another store's or another order's, such as a copy of this store's database: never closed from here.
+                    Orboni_WC_Log::error(sprintf('Order %d: %s, but session %s is not this order\'s, so it was not closed.', $order_id, $why, $id));
+
+                    continue;
+                }
                 if (self::moving($session, $seen)) {
                     $said = sprintf('Order %d: %s, but money is on its way on session %s; it was not closed.', $order_id, $why, $id);
                     if ($noted) {
@@ -697,6 +1230,19 @@ class Orboni_WC_Order_Sync
                     continue;
                 }
                 if (! self::payable($session)) {
+                    continue;
+                }
+                if (! $by_store && self::coin_waits($session)) {
+                    Orboni_WC_Log::info(sprintf('Order %d: %s, but a coin is chosen on session %s; it is closed an hour after its end.', $order_id, $why, $id));
+                    $spared[$id] = self::spare_end($session);
+                    if ($noted) {
+                        $order->add_order_note(sprintf(
+                            /* translators: %s: Orboni checkout session id */
+                            __('This order was cancelled, but a coin was chosen on its Orboni payment page %s, so the page was left open for now: the buyer may have sent the payment from an exchange, and a payment that arrives on it still pays this order. An hour after the page\'s end it is closed, unless money is on its way on it.', 'orboni-for-woocommerce'),
+                            $id
+                        ));
+                    }
+
                     continue;
                 }
 
@@ -731,6 +1277,201 @@ class Orboni_WC_Order_Sync
                 Orboni_WC_Log::error(sprintf('Order %d: %s, but session %s was not closed: %s', $order_id, $why, $id, $e->getMessage()));
             }
         }
+        if ($spared !== []) {
+            try {
+                // Kept with their end: a read-back looks at each when it should have run out, and closes it an hour after.
+                $fresh = self::fresh($order_id);
+                $kept = $fresh ? $fresh->get_meta(self::META_CANCEL_SPARED) : [];
+                self::save($order_id, [self::META_CANCEL_SPARED => $spared + (is_array($kept) ? $kept : [])]);
+                self::add_check($order_id, min(array_map([self::class, 'spare_look'], $spared)));
+            } catch (Throwable $e) {
+                Orboni_WC_Log::error(sprintf('Order %d: the pages left open for their coin could not be kept to close later: %s', $order_id, $e->getMessage()));
+            }
+        }
+    }
+
+    /**
+     * The pages a cancel that was not the store's own left open for the coin
+     * chosen on them ({@see close_pages()}), each with its end. A read-back
+     * that finds a page past that end reads it, under the order's lock, while
+     * the order is still cancelled. Still open, held by Orboni past its time
+     * (a network it cannot read), it is looked at again a quarter of an hour
+     * later, and its end is kept as that look ({@see spare_end()}): when that
+     * look finds it run out, it ran out before then. Run out, it waits until
+     * an hour after the later of that end and Orboni's, then it is closed
+     * while it is this order's, nothing is paid or on its way on it, and
+     * Orboni could still complete a payment on it ({@see payable()}). Money on
+     * it (which puts the order on hold first) leaves it open, as a cancel
+     * does. One Orboni could not be read about, or would not close, is tried
+     * again a quarter of an hour later. Past LATE_HOURS after its end it is
+     * let go: Orboni completes nothing on it any more.
+     */
+    private static function close_spared($order_id)
+    {
+        $gateway = orboni_wc_gateway();
+        $secret = $gateway ? (string) $gateway->get_option('secret_key') : '';
+        if ($secret === '') {
+            return;
+        }
+        try {
+            $order = self::fresh($order_id);
+            $spared = $order ? $order->get_meta(self::META_CANCEL_SPARED) : [];
+        } catch (Throwable $e) {
+            Orboni_WC_Log::error(sprintf('Order %d: the pages left open for their coin could not be read: %s', $order_id, $e->getMessage()));
+            self::check_again($order_id);
+
+            return;
+        }
+        if (! is_array($spared) || $spared === []) {
+            return;
+        }
+        $lock = 'orboni_wc_lock_'.$order_id;
+        if (! Orboni_WC_Lock::take($lock)) {
+            self::check_again($order_id);
+
+            return;
+        }
+        try {
+            $order = self::fresh($order_id);
+            $spared = $order ? $order->get_meta(self::META_CANCEL_SPARED) : [];
+            if (! $order || ! is_array($spared)) {
+                return;
+            }
+            $left = [];
+            $retry = false;
+            $api = new Orboni_WC_Api($secret, true);
+            foreach ($spared as $id => $ends) {
+                $id = (string) $id;
+                $ends = (int) $ends;
+                if (! $order->has_status('cancelled') || $ends < time() - self::LATE_HOURS * HOUR_IN_SECONDS) {
+                    continue;
+                }
+                if ($ends > time()) {
+                    // Not run out yet, as far as anyone knows: nothing to look at.
+                    $left[$id] = $ends;
+
+                    continue;
+                }
+                $session = $api->get_session($id);
+                if (is_wp_error($session)) {
+                    if (! Orboni_WC_Api::not_found($session)) {
+                        Orboni_WC_Log::error(sprintf('Order %d: session %s, left open for its coin, could not be read to close it: %s', $order_id, $id, $session->get_error_message()));
+                        $left[$id] = $ends;
+                        $retry = true;
+                    }
+
+                    continue;
+                }
+                if (! self::belongs($order, $session)) {
+                    continue;
+                }
+                if (($session['status'] ?? '') === 'open') {
+                    $left[$id] = max($ends, self::spare_end($session));
+
+                    continue;
+                }
+                // The later of its end as kept (it was seen open until then) and Orboni's.
+                $ends = max($ends, (int) ($session['expires_at'] ?? 0));
+                if ($ends + self::COIN_SECONDS > time()) {
+                    $left[$id] = $ends;
+
+                    continue;
+                }
+                if ((string) ($session['payment_status'] ?? '') !== 'unpaid' || ! self::payable($session)) {
+                    continue;
+                }
+                $closed = $api->expire_session($id);
+                if (is_wp_error($closed)) {
+                    if (! Orboni_WC_Api::not_found($closed)) {
+                        Orboni_WC_Log::error(sprintf('Order %d: session %s, left open for its coin, could not be closed: %s', $order_id, $id, $closed->get_error_message()));
+                        $left[$id] = $ends;
+                        $retry = true;
+                    }
+
+                    continue;
+                }
+                // Orboni answers a page it would not close as it is: only closed_at says it was.
+                if (! empty($closed['closed_at'])) {
+                    Orboni_WC_Log::info(sprintf('Order %d: session %s, left open for its coin, closed an hour after its end.', $order_id, $id));
+                    $order->add_order_note(sprintf(
+                        /* translators: %s: Orboni checkout session id */
+                        __('Its Orboni payment page %s, left open for the coin chosen on it when this order was cancelled, is closed now, an hour after its end: money sent to it from now on is held for your review in the Orboni dashboard.', 'orboni-for-woocommerce'),
+                        $id
+                    ));
+                }
+            }
+            if ($left !== $spared) {
+                self::save($order_id, [self::META_CANCEL_SPARED => $left]);
+            }
+            if ($left !== []) {
+                $next = min(array_map([self::class, 'spare_look'], $left));
+                // Never sooner than CHECK_AGAIN minutes after a read or close that failed, nor in a loop.
+                self::add_check($order_id, max($next, time() + ($retry ? self::CHECK_AGAIN * MINUTE_IN_SECONDS : MINUTE_IN_SECONDS)));
+            }
+        } catch (Throwable $e) {
+            Orboni_WC_Log::error(sprintf('Order %d: the pages left open for their coin were not closed: %s', $order_id, $e->getMessage()));
+            self::check_again($order_id);
+        } finally {
+            Orboni_WC_Lock::release($lock);
+        }
+    }
+
+    /**
+     * A page with a coin chosen, left open by a cancel: when it ends, as kept.
+     * Orboni's end while it is open before it; one Orboni still shows open
+     * past its time (a network it cannot read) is open at least until it is
+     * looked at again, CHECK_AGAIN minutes on, so the hour after it counts
+     * from no sooner than it ran out.
+     *
+     * @param  array<string, mixed>  $session
+     */
+    private static function spare_end(array $session)
+    {
+        $ends = (int) ($session['expires_at'] ?? 0);
+
+        return ($session['status'] ?? '') === 'open' && $ends <= time() ? time() + self::CHECK_AGAIN * MINUTE_IN_SECONDS : $ends;
+    }
+
+    /** When a page a cancel left open is to be looked at: at its end while that is ahead, an hour after it once it is past. */
+    private static function spare_look($ends)
+    {
+        return (int) $ends > time() ? (int) $ends : (int) $ends + self::COIN_SECONDS;
+    }
+
+    /** An action of Action Scheduler's begins: {@see by_store()}. */
+    public static function in_queue()
+    {
+        self::$in_queue = true;
+    }
+
+    /** An action of Action Scheduler's ended, or failed. */
+    public static function out_of_queue()
+    {
+        self::$in_queue = false;
+    }
+
+    /**
+     * A cancel the store made itself: by someone who may edit orders, on a
+     * request of their own. Never WP-Cron's or Action Scheduler's work (a
+     * time limit, another plugin's): their runner may carry the cookies of
+     * whoever's visit started it, an admin's too.
+     */
+    private static function by_store()
+    {
+        return current_user_can('edit_shop_orders') && ! wp_doing_cron() && ! self::$in_queue;
+    }
+
+    /**
+     * A page with a coin chosen on it, open or ended less than an hour ago
+     * (COIN_SECONDS): an address was shown, and a transfer sent from an
+     * exchange may not be seen yet.
+     *
+     * @param  array<string, mixed>  $session
+     */
+    private static function coin_waits(array $session)
+    {
+        return ! empty($session['payment'])
+            && (($session['status'] ?? '') === 'open' || (int) ($session['expires_at'] ?? 0) > time() - self::COIN_SECONDS);
     }
 
     /**
@@ -903,6 +1644,55 @@ class Orboni_WC_Order_Sync
             && (string) (((array) ($session['metadata'] ?? []))['woocommerce_site'] ?? '') === Orboni_WC_Gateway::site_key();
     }
 
+    /**
+     * A page of this order that nobody may be paying, as Orboni shows it
+     * now: open, nothing paid, within its time, and no coin chosen on it. A
+     * coin chosen means an address was shown, and the buyer may have sent
+     * to it from an exchange; Orboni's page chooses the coin by itself when
+     * it offers only one.
+     *
+     * @param  mixed  $session
+     */
+    public static function untouched(WC_Order $order, $session)
+    {
+        return is_array($session) && self::belongs($order, $session)
+            && ($session['status'] ?? '') === 'open' && ($session['payment_status'] ?? '') === 'unpaid'
+            && (int) ($session['expires_at'] ?? 0) > time()
+            && array_key_exists('payment', $session) && $session['payment'] === null;
+    }
+
+    /**
+     * A page of this order, open with nothing paid, with a coin chosen on
+     * it: the buyer may be paying it.
+     *
+     * @param  mixed  $session
+     */
+    public static function picking(WC_Order $order, $session)
+    {
+        return is_array($session) && self::belongs($order, $session)
+            && ($session['status'] ?? '') === 'open' && ($session['payment_status'] ?? '') === 'unpaid'
+            && ! empty($session['payment']);
+    }
+
+    /**
+     * The back link left this page open for the coin chosen on it: true the
+     * first time, so its note is written once however often the buyer
+     * comes back by it.
+     */
+    public static function spare($order_id, $session_id)
+    {
+        $order = self::fresh($order_id);
+        $spared = $order ? $order->get_meta(self::META_SPARED) : [];
+        $spared = is_array($spared) ? array_values(array_filter($spared, 'is_string')) : [];
+        if (! $order || in_array((string) $session_id, $spared, true)) {
+            return false;
+        }
+        $spared[] = (string) $session_id;
+        self::save($order_id, [self::META_SPARED => array_slice($spared, -self::PAGES_READ)]);
+
+        return true;
+    }
+
     /** Whether what `payment_complete()` saves for this session is in the database. */
     private static function granted(WC_Order $order, $id)
     {
@@ -956,6 +1746,12 @@ class Orboni_WC_Order_Sync
             self::move_on($order_id, ['step' => '', 'by' => '']);
             self::left_note($order, $session, __('The order had not been marked paid yet.', 'orboni-for-woocommerce'));
         } elseif ((self::states($order)[$id] ?? '') === $state) {
+            return;
+        }
+        if (! $again && ! self::open($order) && in_array((string) ($session['payment_status'] ?? ''), ['processing', 'held', 'partially_paid'], true)) {
+            // Paid another way or by hand, in another plugin's status, refunded or in the trash: no hold, and said for what it is.
+            self::money_elsewhere($order, $session, '');
+
             return;
         }
         self::unpaid($order, $session);
@@ -1014,11 +1810,21 @@ class Orboni_WC_Order_Sync
                 return;
         }
 
+        // Judged by the page as just read: its state as last applied only says what money was on it
+        // (`paid`: a page that paid less than the order came to, refused).
+        $was = (string) (explode(':', (string) (self::states($order)[$id] ?? ''))[1] ?? '');
+        $gone = self::has_money(['payment_status' => $was]);
+        $said = self::vanished_text($id);
         if (self::elsewhere($order, $id)) {
+            if ($gone) {
+                // Money on another of its pages keeps the order as it is.
+                $order->add_order_note($said);
+                self::alert($order, 'vanished:'.$id.':'.$was, $said);
+            }
+
             return;
         }
 
-        $gone = self::has_money(['payment_status' => explode(':', self::states($order)[$id] ?? '')[1] ?? '']);
         // Another gateway chosen since may be what it waits for now.
         $ours = $order->get_payment_method('edit') === 'orboni'
             && ($order->has_status('pending') || ($gone && $order->has_status('on-hold') && $order->get_meta(self::META_HELD) === 'yes'));
@@ -1031,13 +1837,28 @@ class Orboni_WC_Order_Sync
             } finally {
                 self::$running_out = 0;
             }
-            $order->add_order_note(__('The Orboni payment page expired with nothing paid.', 'orboni-for-woocommerce'));
+            $expired = __('The Orboni payment page expired with nothing paid.', 'orboni-for-woocommerce');
+            $order->add_order_note($gone ? $said.' '.$expired : $expired);
+            if ($gone) {
+                self::alert($order, 'vanished:'.$id.':'.$was, $said);
+            }
         } elseif ($gone) {
             if ($ours) {
                 self::set_status($order_id, 'pending');
             }
-            $order->add_order_note(__('The payment that had come is no longer on the chain: nothing is paid on that page.', 'orboni-for-woocommerce'));
+            $order->add_order_note($said);
+            self::alert($order, 'vanished:'.$id.':'.$was, $said);
         }
+    }
+
+    /** What is said when money a page had is no longer on the chain, or never confirmed. */
+    private static function vanished_text($id)
+    {
+        return sprintf(
+            /* translators: %s: Orboni checkout session id */
+            __('The money that was on its way to Orboni payment page %s, or that arrived on it, is no longer on the chain, or was never confirmed: nothing is paid on that page now.', 'orboni-for-woocommerce'),
+            $id
+        );
     }
 
     /**
@@ -1225,6 +2046,10 @@ class Orboni_WC_Order_Sync
         self::move_on($order_id, ['step' => $step]);
         Orboni_WC_Actions::forget($order_id);
         self::set_state($order_id, $session);
+        if ($step === self::PAID) {
+            // Moved on by hand earlier, or in another plugin's status: no change to a paid status tells of it now.
+            self::close_later($order_id);
+        }
         self::schedule_at($order_id, array_map(static function ($minutes) {
             return time() + $minutes * MINUTE_IN_SECONDS;
         }, self::CHECK_AFTER_PAID));
@@ -1304,6 +2129,8 @@ class Orboni_WC_Order_Sync
             if ($paid_here && $new) {
                 self::paid_twice($order, $session);
                 self::set_state($order_id, $session);
+            } elseif ($id !== $paid_by && $new) {
+                self::money_elsewhere($order, $session, $paid_by);
             }
 
             return;
@@ -1355,11 +2182,13 @@ class Orboni_WC_Order_Sync
         }
 
         if ($event === self::EXTRA) {
-            $order->add_order_note(sprintf(
+            $text = sprintf(
                 /* translators: %s: the amount received in all, with its currency */
                 __('More money arrived after this order was paid: %s received in all. Orboni does not complete an order twice; send the difference back from your wallet if the buyer asks.', 'orboni-for-woocommerce'),
                 self::money($session, 'amount_received')
-            ));
+            );
+            $order->add_order_note($text);
+            self::alert($order, 'extra:'.$id, $text);
         }
     }
 
@@ -1398,13 +2227,15 @@ class Orboni_WC_Order_Sync
      */
     private static function left_alone(WC_Order $order, array $session)
     {
-        $order->add_order_note(sprintf(
+        $text = sprintf(
             /* translators: 1: Orboni session id, 2: the amount received, with its currency, 3: the order's status, e.g. "Refunded" */
-            __('Orboni shows session %1$s paid in full (%2$s received), but this order is %3$s. It was left as it is.', 'orboni-for-woocommerce'),
+            __('Orboni shows session %1$s paid in full (%2$s received), but this order is %3$s. It was left as it is: send the money back to the buyer from your wallet, or record the payment by hand.', 'orboni-for-woocommerce'),
             (string) $session['id'],
             self::money($session, 'amount_received'),
             wc_get_order_status_name($order->get_status('edit'))
-        ));
+        );
+        $order->add_order_note($text);
+        self::alert($order, 'alone:'.$session['id'], $text);
     }
 
     /**
@@ -1414,13 +2245,152 @@ class Orboni_WC_Order_Sync
      */
     private static function paid_twice(WC_Order $order, array $session)
     {
-        $order->add_order_note(sprintf(
+        $text = sprintf(
             /* translators: 1: Orboni session id, 2: the amount received, with its currency */
             __('This order was already paid, and a second payment page (%1$s) was paid as well: %2$s. Send it back to the buyer from your wallet.', 'orboni-for-woocommerce'),
             (string) $session['id'],
             self::money($session, 'amount_received')
-        ));
+        );
+        $order->add_order_note($text);
         Orboni_WC_Log::error(sprintf('Order %d: paid twice, again by session %s.', $order->get_id(), $session['id']));
+        self::alert($order, 'paid_twice:'.$session['id'], $text);
+    }
+
+    /**
+     * Money on its way, held for review, or part of a payment, on a page of
+     * an order that no page is paying now (paid by another page, another
+     * gateway or by hand, or taken back after its money left the chain): a
+     * note, once a page and kind, and one email when something is to be
+     * done. What a payment in full there would still be recorded as the
+     * order's payment (an order moved on by hand with no transaction, or
+     * taken back) is said as such: part of it on a page still open is asked
+     * for in full there, and nothing is to be sent back yet. What completes
+     * is left to its own handling: "paid as well", or the order's payment.
+     *
+     * @param  array<string, mixed>  $session
+     * @param  string  $paid_by  the page that paid it, or an empty string
+     *
+     * @throws RuntimeException when its state was not kept
+     */
+    private static function money_elsewhere(WC_Order $order, array $session, $paid_by)
+    {
+        $order_id = $order->get_id();
+        $id = (string) $session['id'];
+        $payment = (string) ($session['payment_status'] ?? '');
+        if ($payment === 'unpaid') {
+            // What was on that page left the chain or never confirmed: said, and nothing more to look for there.
+            $was = (string) (explode(':', (string) (self::states($order)[$id] ?? ''))[1] ?? '');
+            if (self::has_money(['payment_status' => $was])) {
+                if (! self::paid_by_page($order, $paid_by)) {
+                    $then = __('This order does not wait for it: nothing is to be sent back for it.', 'orboni-for-woocommerce');
+                } elseif (self::open($order)) {
+                    // Taken back after the money that paid it left the chain: it waits again.
+                    $then = __('The order still waits for its payment.', 'orboni-for-woocommerce');
+                } else {
+                    $then = __('Nothing was recorded for it on this order.', 'orboni-for-woocommerce');
+                }
+                $said = self::vanished_text($id).' '.$then;
+                $order->add_order_note($said);
+                self::alert($order, 'vanished:'.$id.':'.$was, $said);
+                self::set_state($order_id, $session);
+            }
+
+            return;
+        }
+        if (! in_array($payment, ['processing', 'held', 'partially_paid'], true)) {
+            return;
+        }
+        $waits = self::paid_by_page($order, $paid_by);
+        // Refunded, or in the trash: an order nobody is to be paid for any more.
+        $done = ! $order->is_paid() && ! self::moved_on($order);
+        $kind = static function ($status, $payment) use ($waits) {
+            if ($payment === 'processing' || $payment === 'held') {
+                return $payment;
+            }
+
+            return $payment === 'partially_paid' ? ($status === 'open' && $waits ? 'asks' : 'back') : '';
+        };
+        [$was_status, $was_payment] = explode(':', (string) (self::states($order)[$id] ?? '')) + ['', ''];
+        $now = $kind((string) ($session['status'] ?? ''), $payment);
+        // Said once a kind: part paid while the page was open, then when it closed, is said again only when it changes what to do.
+        if ($kind($was_status, $was_payment) !== $now) {
+            $label = wc_get_order_status_name($order->get_status('edit'));
+            if ($now === 'processing') {
+                $text = sprintf(
+                    /* translators: 1: Orboni checkout session id, 2: the order's status, e.g. "Processing" */
+                    __('A payment is on its way to Orboni payment page %1$s of this order, which is %2$s.', 'orboni-for-woocommerce'),
+                    $id,
+                    $label
+                ).' '.($waits
+                    ? __('Once it is final, it is recorded as this order\'s payment.', 'orboni-for-woocommerce')
+                    : __('It does not pay this order: once it is final, a note here says so.', 'orboni-for-woocommerce'));
+            } elseif ($now === 'held' && $waits) {
+                $text = sprintf(
+                    /* translators: 1: Orboni checkout session id, 2: the order's status, e.g. "On hold", 3: the amount received, with its currency */
+                    __('Money arrived on Orboni payment page %1$s of this order, which is %2$s: %3$s, held for your review in the Orboni dashboard. Accepted there, it is recorded as this order\'s payment.', 'orboni-for-woocommerce'),
+                    $id,
+                    $label,
+                    self::money($session, 'amount_received')
+                );
+            } elseif ($now === 'held' && $done) {
+                $text = sprintf(
+                    /* translators: 1: Orboni checkout session id, 2: the order's status, e.g. "Refunded", 3: the amount received, with its currency */
+                    __('Money arrived on Orboni payment page %1$s of this order, which is %2$s: %3$s, held for your review in the Orboni dashboard. This order no longer waits for a payment: decide there, and send it back to the buyer from your wallet.', 'orboni-for-woocommerce'),
+                    $id,
+                    $label,
+                    self::money($session, 'amount_received')
+                );
+            } elseif ($now === 'held') {
+                $text = sprintf(
+                    /* translators: 1: Orboni checkout session id, 2: the order's status, e.g. "Processing", 3: the amount received, with its currency */
+                    __('Money arrived on Orboni payment page %1$s of this order, which is %2$s: %3$s, held for your review in the Orboni dashboard. Decide there, and send it back to the buyer from your wallet if they paid twice.', 'orboni-for-woocommerce'),
+                    $id,
+                    $label,
+                    self::money($session, 'amount_received')
+                );
+            } elseif ($now === 'asks') {
+                $text = sprintf(
+                    /* translators: 1: Orboni checkout session id, 2: the order's status, e.g. "Processing", 3: the amount received, 4: the amount due, each with its currency */
+                    __('Part of a payment arrived on Orboni payment page %1$s of this order, which is %2$s: %3$s of %4$s. The page asks the buyer for the rest, and a payment in full there is recorded as this order\'s payment: nothing is to be sent back yet.', 'orboni-for-woocommerce'),
+                    $id,
+                    $label,
+                    self::money($session, 'amount_received'),
+                    self::money($session, 'amount_due')
+                );
+            } else {
+                $text = sprintf(
+                    /* translators: 1: Orboni checkout session id, 2: the order's status, e.g. "Processing", 3: the amount received, 4: the amount due, each with its currency */
+                    __('Part of a payment arrived on Orboni payment page %1$s of this order, which is %2$s: %3$s of %4$s. It does not pay this order: send it back to the buyer from your wallet.', 'orboni-for-woocommerce'),
+                    $id,
+                    $label,
+                    self::money($session, 'amount_received'),
+                    self::money($session, 'amount_due')
+                );
+            }
+            $order->add_order_note($text);
+            Orboni_WC_Log::error(sprintf('Order %d: money %s on session %s of an order no page pays now.', $order_id, $payment, $id));
+            if ($now === 'back' || $now === 'held') {
+                self::alert($order, 'elsewhere:'.$id.':'.$now, $text);
+            }
+        }
+        self::set_state($order_id, $session);
+    }
+
+    /**
+     * Whether a payment in full on another of the order's pages would still
+     * be recorded as its payment: an order moved on by hand with no
+     * transaction ({@see arrived()}), or one taken back after the money that
+     * paid it left the chain, which waits again ({@see follow()}).
+     *
+     * @param  string  $paid_by  the page that paid it, or an empty string
+     */
+    private static function paid_by_page(WC_Order $order, $paid_by)
+    {
+        if ($paid_by === '') {
+            return $order->is_paid() && $order->get_payment_method('edit') === 'orboni' && (string) $order->get_transaction_id('edit') === '';
+        }
+
+        return self::open($order) && in_array(self::step($order, $paid_by), [self::REVERSING, self::REVERSED_STEP], true);
     }
 
     /**

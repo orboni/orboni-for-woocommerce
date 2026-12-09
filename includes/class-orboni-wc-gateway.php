@@ -253,7 +253,8 @@ class Orboni_WC_Gateway extends WC_Payment_Gateway
         $existing = (string) $order->get_meta(self::META_SESSION);
         if ($existing !== '' && (int) $order->get_meta(self::META_AMOUNT) === $amount) {
             $session = $read[$existing] ?? $api->get_session($existing);
-            if (self::reusable($session)) {
+            // A coin chosen on it: the buyer may be paying it, so it is never replaced, whatever time it has left.
+            if (self::reusable($session) || (Orboni_WC_Order_Sync::picking($order, $session) && is_string($session['url'] ?? null))) {
                 return ['result' => 'success', 'redirect' => $session['url']];
             }
         }
@@ -397,13 +398,16 @@ class Orboni_WC_Gateway extends WC_Payment_Gateway
     /**
      * The payment page's back link (`/wc-api/orboni_back/`, with the order,
      * its key and the page). That page is read back, and closed at Orboni
-     * while it is open with nothing paid, so nothing arrives on it later;
-     * no other page is. Then, as before: the checkout, whose cart is still
-     * full, or the order's own pay page for an order made in the admin; the
-     * order's page when it is paid, or money is on its way. A page part
-     * paid sends the buyer back to it while it asks for the rest, and to
-     * the order's page once it does not: the checkout would make a new
-     * order and a page for the whole amount beside the money already sent.
+     * while nobody may be paying it (this order's, open, nothing paid,
+     * within its time, no coin chosen on it), so nothing arrives on it
+     * later; no other page is. A page with a coin chosen on it is left open,
+     * with a note: the buyer may have sent the payment from an exchange.
+     * Then, as before: the checkout, whose cart is still full, or the
+     * order's own pay page for an order made in the admin; the order's page
+     * when it is paid, or money is on its way. A page part paid sends the
+     * buyer back to it while it asks for the rest, and to the order's page
+     * once it does not: the checkout would make a new order and a page for
+     * the whole amount beside the money already sent.
      */
     public static function on_back()
     {
@@ -429,7 +433,18 @@ class Orboni_WC_Gateway extends WC_Payment_Gateway
                 $read = $api->get_session($id);
                 $session = is_wp_error($read) ? null : $read;
             }
-            if ($result === 'applied' && ($session['status'] ?? '') === 'open' && ($session['payment_status'] ?? '') === 'unpaid') {
+            $order = wc_get_order($order_id);
+            if ($result === 'applied' && $order instanceof WC_Order && Orboni_WC_Order_Sync::picking($order, $session)) {
+                // An address was shown: the buyer may have sent to it from an exchange. Left open; said once.
+                if (Orboni_WC_Order_Sync::spare($order_id, $id)) {
+                    $order->add_order_note(sprintf(
+                        /* translators: %s: Orboni checkout session id */
+                        __('The buyer went back from the Orboni payment page (session %s) after choosing a coin on it, so it was left open: they may have sent the payment from an exchange. A payment that arrives on it still pays this order.', 'orboni-for-woocommerce'),
+                        $id
+                    ));
+                }
+            } elseif ($result === 'applied' && $order instanceof WC_Order && Orboni_WC_Order_Sync::untouched($order, $session)) {
+                // Nobody may be paying it: closed, so it cannot be paid after the buyer chose to pay again or another way.
                 $closed = $api->expire_session($id);
                 if (is_wp_error($closed)) {
                     Orboni_WC_Log::error(sprintf('Order %d: the buyer went back, but session %s could not be closed: %s', $order_id, $id, $closed->get_error_message()));
@@ -567,7 +582,11 @@ class Orboni_WC_Gateway extends WC_Payment_Gateway
         return implode(', ', array_filter($names));
     }
 
-    /** At most `$max` characters, cut at a word with an ellipsis. */
+    /**
+     * At most `$max` characters, cut at a word with an ellipsis. Only the
+     * multibyte functions WordPress provides without mbstring
+     * (`mb_strlen()`, `mb_substr()`); the space looked for is one byte.
+     */
     private static function fit($text, $max)
     {
         $text = trim((string) preg_replace('/\s+/u', ' ', (string) $text), " \t\n\r\0\x0B");
@@ -575,9 +594,9 @@ class Orboni_WC_Gateway extends WC_Payment_Gateway
             return $text;
         }
         $cut = mb_substr($text, 0, $max - 1);
-        $space = mb_strrpos($cut, ' ');
-        if ($space !== false && $space > $max / 2) {
-            $cut = mb_substr($cut, 0, $space);
+        $space = strrpos($cut, ' ');
+        if ($space !== false && mb_strlen(substr($cut, 0, $space)) > $max / 2) {
+            $cut = substr($cut, 0, $space);
         }
 
         return rtrim($cut, ' ,.;:').'…';
