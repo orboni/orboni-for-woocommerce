@@ -238,8 +238,8 @@ class Orboni_WC_Gateway extends WC_Payment_Gateway
 
                     return self::unavailable();
                 }
-            } elseif (($session['payment_status'] ?? '') === 'partially_paid' && self::reusable($session)) {
-                // That page asks for the rest.
+            } elseif (($session['payment_status'] ?? '') === 'partially_paid' && self::reusable($session) && self::covers($order, $session)) {
+                // That page asks for the rest of what is due now.
                 return ['result' => 'success', 'redirect' => $session['url']];
             } elseif (Orboni_WC_Order_Sync::pays($order, $session)) {
                 Orboni_WC_Order_Sync::sync($order->get_id(), $id);
@@ -254,7 +254,7 @@ class Orboni_WC_Gateway extends WC_Payment_Gateway
         if ($existing !== '' && (int) $order->get_meta(self::META_AMOUNT) === $amount) {
             $session = $read[$existing] ?? $api->get_session($existing);
             // A coin chosen on it: the buyer may be paying it, so it is never replaced, whatever time it has left.
-            if (self::reusable($session) || (Orboni_WC_Order_Sync::picking($order, $session) && is_string($session['url'] ?? null))) {
+            if (self::covers($order, $session) && (self::reusable($session) || (Orboni_WC_Order_Sync::picking($order, $session) && is_string($session['url'] ?? null)))) {
                 return ['result' => 'success', 'redirect' => $session['url']];
             }
         }
@@ -391,7 +391,14 @@ class Orboni_WC_Gateway extends WC_Payment_Gateway
         // Nothing paid on it while the order knows of no money elsewhere, or only part, which the page asks the rest of.
         if ($result === 'applied' && $order instanceof WC_Order && ! $order->is_paid() && self::reusable($session)
             && (($payment === 'unpaid' && $order->has_status(['pending', 'failed'])) || ($payment === 'partially_paid' && $order->has_status(['pending', 'failed', 'on-hold'])))) {
-            self::redirect_to($session['url']);
+            if (self::covers($order, $session)) {
+                self::redirect_to($session['url']);
+            }
+            // It asks less than the order comes to now (edited since): the order's own pay page makes one for what is due.
+            if ($order->needs_payment()) {
+                wp_safe_redirect($order->get_checkout_payment_url(), 303);
+                exit;
+            }
         }
     }
 
@@ -466,8 +473,8 @@ class Orboni_WC_Gateway extends WC_Payment_Gateway
 
         $order = wc_get_order($order_id);
         $payment = is_array($session) ? (string) ($session['payment_status'] ?? '') : '';
-        if ($order instanceof WC_Order && ! $order->is_paid() && $payment === 'partially_paid' && self::reusable($session)) {
-            // That page asks for the rest.
+        if ($order instanceof WC_Order && ! $order->is_paid() && $payment === 'partially_paid' && self::reusable($session) && self::covers($order, $session)) {
+            // That page asks for the rest of what is due now.
             self::redirect_to($session['url']);
         }
         if ($order instanceof WC_Order && ($order->is_paid() || in_array($payment, ['processing', 'partially_paid', 'held', 'paid'], true))) {
@@ -519,11 +526,18 @@ class Orboni_WC_Gateway extends WC_Payment_Gateway
         }
         $payment = $session ? (string) ($session['payment_status'] ?? '') : '';
         $order = wc_get_order($order_id);
+        // Confirmed by that payment once it is final: the order still takes one, and the page asks what is due now.
+        $pays = $order instanceof WC_Order && self::covers($order, $session)
+            && (Orboni_WC_Order_Sync::unfinished($order) || Orboni_WC_Order_Sync::takes_payment($order));
         // Paid, and the order could not follow it yet: a later check does.
         if ($payment === 'processing' || ($payment === 'paid' && $order instanceof WC_Order && Orboni_WC_Order_Sync::unfinished($order))) {
-            echo '<p class="orboni-wc-waiting">'.esc_html__('Your payment is on its way. The order will be confirmed as soon as the network confirms the transfer — you can close this page.', 'orboni-for-woocommerce').'</p>';
+            echo '<p class="orboni-wc-waiting">'.esc_html($pays
+                ? __('Your payment is on its way. The order will be confirmed as soon as the network confirms the transfer — you can close this page.', 'orboni-for-woocommerce')
+                : __('Your payment is on its way. Once the network confirms the transfer, the store will look at it and be in touch about this order.', 'orboni-for-woocommerce')).'</p>';
         } elseif ($payment === 'held') {
-            echo '<p class="orboni-wc-waiting">'.esc_html__('Your payment has arrived and the store is checking it. You will hear from the store once the order is confirmed.', 'orboni-for-woocommerce').'</p>';
+            echo '<p class="orboni-wc-waiting">'.esc_html($pays
+                ? __('Your payment has arrived and the store is checking it. You will hear from the store once the order is confirmed.', 'orboni-for-woocommerce')
+                : __('Your payment has arrived and the store is checking it. You will hear from the store about this order.', 'orboni-for-woocommerce')).'</p>';
         }
     }
 
@@ -615,6 +629,20 @@ class Orboni_WC_Gateway extends WC_Payment_Gateway
     }
 
     /**
+     * A page that asks what the order comes to now, in its currency: a
+     * buyer sent to it is never asked for less than is due (an order an
+     * admin edited after the page was made).
+     *
+     * @param  mixed  $session
+     */
+    public static function covers(WC_Order $order, $session)
+    {
+        return is_array($session)
+            && strtoupper((string) ($session['currency'] ?? '')) === strtoupper((string) $order->get_currency())
+            && (int) ($session['amount_total'] ?? 0) >= self::minor((float) $order->get_total(), (string) $order->get_currency());
+    }
+
+    /**
      * A session the buyer can still pay on: open, with its page, and more
      * than REUSE_MIN_SECONDS before it runs out.
      *
@@ -662,9 +690,32 @@ class Orboni_WC_Gateway extends WC_Payment_Gateway
     /**
      * This store among others on the same Orboni project: in the idempotency
      * key and the session's metadata, so two stores' order 42 never meet.
+     * The home address as saved, not `home_url()`, which a language plugin
+     * (WPML's or Polylang's language folders) or a request over https
+     * changes from one request to the next: a page made in the buyer's
+     * request would read as another store's in the webhook's.
      */
     public static function site_key()
     {
+        return substr(hash('sha256', untrailingslashit((string) get_option('home'))), 0, 12);
+    }
+
+    /**
+     * The marker 1.0.3 and before put on their pages: a hash of `home_url()`
+     * as this request has it. Still taken as this store's, so a page open,
+     * or with money on its way, when the plugin was updated is never left
+     * behind.
+     */
+    public static function legacy_site_key()
+    {
         return substr(hash('sha256', (string) home_url()), 0, 12);
+    }
+
+    /** Whether a session's store marker is this store's: the one made now, or the one before 1.0.4. @param  mixed  $marker */
+    public static function is_site($marker)
+    {
+        $marker = is_string($marker) ? $marker : '';
+
+        return $marker !== '' && ($marker === self::site_key() || $marker === self::legacy_site_key());
     }
 }

@@ -72,7 +72,7 @@ class Orboni_WC_Webhook
         $id = (string) ($object['id'] ?? '');
         $reference = (string) ($object['client_reference_id'] ?? '');
         $site = (string) (((array) ($object['metadata'] ?? []))['woocommerce_site'] ?? '');
-        if (preg_match(Orboni_WC_Api::SESSION_ID, $id) !== 1 || ! ctype_digit($reference) || $site !== Orboni_WC_Gateway::site_key()) {
+        if (preg_match(Orboni_WC_Api::SESSION_ID, $id) !== 1 || ! ctype_digit($reference) || ! Orboni_WC_Gateway::is_site($site)) {
             // Another store's, or a payment link's: not ours to act on.
             return self::answer(200, 'ignored');
         }
